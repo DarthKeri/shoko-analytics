@@ -20,7 +20,7 @@ def requested_models(sources, garage_csv=None):
             key=normalize_text(cell(row,38)), cell(row,40)
             if key in ACTION_MODEL_MAPPING:keys.add(model_key(*ACTION_MODEL_MAPPING[key]))
             if key==('tenet t7 комфорт +',2026):keys.add(TENET)
-    if garage_csv and any(key==('комфорт+','tenet t7','2026') for key,price in bot_offers(garage_csv)):
+    if garage_csv and any(key[1:]==('tenet t7','2026') for key,price in bot_offers(garage_csv)):
         keys.add(TENET)
     return keys & set(MODELS)
 

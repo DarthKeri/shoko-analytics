@@ -181,7 +181,7 @@ def spreadsheet_id(value):
     match = re.search(r'/spreadsheets/d/([A-Za-z0-9_-]+)', value or '')
     result = match.group(1) if match else (value or '').strip()
     if not re.fullmatch(r'[A-Za-z0-9_-]{20,}', result):
-        raise AppError('Укажите ссылку или ID тестовой Google-таблицы.')
+        raise AppError('Укажите ссылку или ID Google-таблицы.')
     return result
 
 
@@ -191,12 +191,10 @@ def target_key(config):
 
 def guard_target(config):
     if not config.get('target'):
-        raise AppError('Не выбрана копия целевой таблицы.')
+        raise AppError('Не выбрана целевая таблица.')
     key = target_key(config)
-    if key == LIVE_ID:
-        raise AppError('Это боевая legacy-таблица. Запись в неё запрещена.')
     if key not in config.get('allowed_targets', []):
-        raise AppError('Цель не разрешена для тестов. В настройках подтвердите, что это копия.')
+        raise AppError('Редактирование этой таблицы не разрешено. В настройках отметьте «Разрешено редактирование» для выбранной таблицы.')
     if config['target_mode'] == 'local':
         path = Path(key)
         if path == PROTECTED_ARCHIVE or PROTECTED_ARCHIVE in path.parents:
@@ -334,6 +332,8 @@ class LocalTarget:
                     metadata={'sheets': [{'properties': {'title': name}} for name in values.sheetnames]})
 
     def prepare_write(self, plan):
+        if plan.get('row_moves'):
+            raise AppError('Перенос моделей внутри блоков поддерживается для Google-таблицы. Выберите Google как целевую таблицу.')
         return None
 
     def write(self, plan, prepared=None):
@@ -399,6 +399,7 @@ class LocalTarget:
 
     def verify(self, plan):
         workbook = load_workbook(self.path, data_only=False)
+        self.formatting_warnings = []
         try:
             from .sheet_backups import backup_matrix, verify_matrix
             for item in plan.get('sheet_backups', []):
@@ -411,8 +412,10 @@ class LocalTarget:
                     for area in highlight_ranges(plan,item['source']):
                         for row in workbook[item['target']].iter_rows(min_row=area['startRowIndex']+1,max_row=area['endRowIndex'],
                                                                        min_col=area['startColumnIndex']+1,max_col=area['endColumnIndex']):
-                            if any(c.fill.fgColor.rgb[-6:]!=HIGHLIGHT_BACKGROUND for c in row):
-                                raise AppError('Подсветка BF-копии не прошла проверку.')
+                            if any(str(c.fill.fgColor.rgb)[-6:]!=HIGHLIGHT_BACKGROUND for c in row):
+                                warning = 'Подсветка BF-копии «' + item['target'] + '» не подтверждена; повторять обновление из-за оформления не нужно.'
+                                if warning not in self.formatting_warnings:
+                                    self.formatting_warnings.append(warning)
             for change in plan['changes']:
                 value = scalar(workbook[change['sheet']].cell(change['row'], change['col']).value)
                 if value != change['after']:
@@ -656,7 +659,14 @@ class GoogleTarget:
                     request = {'updateCells': {'start': {'sheetId': sheet_ids[name], 'rowIndex': row - 1, 'columnIndex': group[0]['col'] - 1}, 'rows': [values], 'fields': 'userEnteredValue'}}
                     requests.append(request)
                     blocks[key] = {'end': row, 'request': request}
-        return prepare_batches(requests)
+        prepared = prepare_batches(requests)
+        if plan.get('row_moves'):
+            # Row moves form a separate atomic final batch, after all cell writes.
+            native = [{'moveDimension': {'source': {'sheetId': sheet_ids[m['sheet']], 'dimension': 'ROWS',
+                       'startIndex': m['source_row']-1, 'endIndex': m['source_row']},
+                       'destinationIndex': m['destination_row']-1}} for m in plan['row_moves']]
+            return tuple(write_batches(prepared)) + tuple(write_batches(prepare_batches(native)))
+        return prepared
 
     def write(self, plan, prepared=None):
         parts = write_batches(prepared if prepared is not None else self.prepare_write(plan))
@@ -716,6 +726,8 @@ class GoogleTarget:
                 verify_matrix(actual['raw'], backup_matrix(source, 'google'), item['target'])
         scope = set(plan['before']['sheets']) | set(plan['after']) if plan.get('rule') == 'docx-rtf-v1' else None
         result = self.snapshot(only=scope) if scope is not None else (self.snapshot(extra=plan['after']) if plan.get('operations') or plan.get('garage') else self.snapshot())
+        from .row_layout import normalized_result
+        result = normalized_result(plan, result)
         baseline = comparison_before(plan)
         renamed = {op['source']: op['target'] for op in plan.get('operations', []) if op['kind'] == 'rename'}
         for name, original in plan['before']['sheets'].items():
@@ -765,12 +777,24 @@ class GoogleTarget:
                 if attempt == 2:
                     raise AppError(f'Ошибка пересчёта Гаража: {mismatch}. Копия сохранена.')
                 time.sleep(2)
-                result = self.snapshot(only=scope) if scope is not None else self.snapshot(extra=plan['after'])
+                result = normalized_result(plan, self.snapshot(only=scope) if scope is not None else self.snapshot(extra=plan['after']))
         if plan.get('garage_checks'):
             from .garage_repairs import verify_garage_repairs
             verify_garage_repairs(result,plan)
         if plan.get('backup_highlights')==1 and plan.get('sheet_backups'):
+            self.highlight_backups_optional(plan,result,copies)
+
+    def highlight_backups_optional(self,plan,result,copies):
+        # Called only after values, formulas and BF contents are verified.
+        # Cosmetic failure must not mark a verified write as uncertain.
+        self.formatting_warnings = []
+        try:
             self.highlight_backups(plan,result,copies)
+        except AppError as exc:
+            self.formatting_warnings.append(
+                'Подсветка BF-копий не подтверждена. Данные записаны и проверены; '
+                'резервные копии сохранены. Повторять обновление из-за подсветки не нужно. '
+                + str(exc))
 
     def highlight_backups(self,plan,result,copies):
         from .sheet_backups import highlight_ranges,highlight_rule,verify_highlight_rule

@@ -8,8 +8,10 @@ import traceback
 
 def run():
     try:
-        from startup_diagnostics import initialize, stage, exception_text
+        from startup_diagnostics import initialize, stage, exception_text, require_unblocked
         initialize()
+        stage('Проверка блокировки библиотек Windows')
+        require_unblocked(Path(__file__).resolve().parent.parent)
         stage('Загрузка точки входа приложения')
         sys.argv[0] = str(Path(__file__).with_name('main.py'))
         entry = runpy.run_path(sys.argv[0], run_name='shoko_application')

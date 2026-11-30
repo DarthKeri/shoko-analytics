@@ -16,7 +16,12 @@ jobs:
       - name: Build and test
         shell: pwsh
         run: ./tools/build.ps1
+      - name: Build verified public installer
+        shell: pwsh
+        run: ./tools/build-installer.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: ShokoAnalytics-Windows
-          path: dist/ShokoAnalytics/
+          path: |
+            dist/ShokoAnalytics/
+            build/installer/ShokoAnalytics-1.1.4-Setup.exe

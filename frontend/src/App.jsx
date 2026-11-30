@@ -10,8 +10,8 @@ import Developer from './Developer.jsx';
 import ActivityChart from './ActivityChart.jsx';
 
 const today=()=>new Date().toLocaleDateString('sv-SE',{timeZone:'Europe/Moscow'});
-const names={prices:'Приказ цен',drivers:'Акционные водители',fleet:'Состав и простои',target:'Целевая таблица',csv:'Выгрузка Гаража CSV'};
-const operations=[['csv','Загрузить файл CSV в лист „Выгрузка_Бот_Гараж“'],['garage','Обновить цены конкурентов в листе „Гараж“'],['actions','Обновить количество акционных водителей в листе „Предложение цен“'],['fleet','Обновить состав автопарка и простои в листе „Предложение цен“'],['prices','Обновить цены аренды из приказа в листе „Предложение цен“']];
+const names={prices:'Приказ цен',drivers:'Акционные водители',fleet:'Состав и простои',target:'Целевая таблица',csv:'Выгрузка Гаража (CSV / XLSX)'};
+const operations=[['csv','Загрузить выгрузку в лист „Выгрузка_Бот_Гараж“'],['garage','Обновить цены конкурентов в листе „Гараж“'],['actions','Обновить количество акционных водителей в листе „Предложение цен“'],['fleet','Обновить состав автопарка и простои в листе „Предложение цен“'],['prices','Обновить цены аренды из приказа в листе „Предложение цен“']];
 const steps=['Проверка файлов и доступа','Чтение исходных данных','Проверка расчётов','Подготовка изменений'];
 const writeSteps=['Проверка актуальности','Создание резервной копии','Запись изменений','Сверка результата'];
 const menus=[['update','Обновление',Database],['copies','Копии',Archive],['developer','Разработчик',Terminal],['settings','Настройки',SettingsIcon]];
@@ -77,9 +77,9 @@ export default function App(){
       {route.page==='developer'&&data.config.developer&&<Developer data={data} busy={busy} call={call} error={uiError} onError={setUiError}/>}
     </>}
   </main></div>
-    {modal?.kind==='write'&&<Modal title={modal.plan.count||modal.plan.operations?.length?'Обновить данные?':'Данные уже актуальны'} onClose={()=>setModal(null)} actions={<><Button disabled={busy} onClick={()=>setModal(null)}>{modal.plan.count||modal.plan.operations?.length?'Отмена':'Закрыть'}</Button>{(modal.plan.count>0||modal.plan.operations?.length>0)&&<Button primary disabled={busy} onClick={()=>{const {id,checksum}=modal.plan;setModal(null);call('write',{id,checksum})}}>Обновить</Button>}</>}>
+    {modal?.kind==='write'&&<Modal title={modal.plan.count||modal.plan.operations?.length||modal.plan.row_moves?.length?'Обновить данные?':'Данные уже актуальны'} onClose={()=>setModal(null)} actions={<><Button disabled={busy} onClick={()=>setModal(null)}>{modal.plan.count||modal.plan.operations?.length||modal.plan.row_moves?.length?'Отмена':'Закрыть'}</Button>{(modal.plan.count>0||modal.plan.operations?.length>0||modal.plan.row_moves?.length>0)&&<Button primary disabled={busy} onClick={()=>{const {id,checksum}=modal.plan;setModal(null);call('write',{id,checksum})}}>Обновить</Button>}</>}>
       <p>Дата обработки: {dateText(modal.plan.date)}</p>
-      {(modal.plan.count>0||modal.plan.operations?.length>0)?<><ul>{modal.plan.selected_operations?.map(id=><li key={id}>{operations.find(([key])=>key===id)?.[1]||id}</li>)}</ul><p>Перед записью будут созданы резервные копии.</p>{modal.plan.google_write?.parts>1&&<p>Запись пройдёт в {modal.plan.google_write.parts} частях. При ошибке уже записанные части сохранятся; обновление остановится.</p>}</>:<p>Обновление не требуется. Резервные копии не создавались.</p>}
+      {(modal.plan.count>0||modal.plan.operations?.length>0||modal.plan.row_moves?.length>0)?<><ul>{modal.plan.selected_operations?.map(id=><li key={id}>{operations.find(([key])=>key===id)?.[1]||id}</li>)}</ul>{modal.plan.row_moves?.length>0&&<p>Модели будут размещены внутри своих блоков: {modal.plan.row_moves.map(row=>`${row.model} ${row.year}`).join(', ')}.</p>}<p>Перед записью будут созданы резервные копии.</p>{modal.plan.google_write?.parts>1&&<p>Запись пройдёт в {modal.plan.google_write.parts} частях. При ошибке уже записанные части сохранятся; обновление остановится.</p>}</>:<p>Обновление не требуется. Резервные копии не создавались.</p>}
       {modal.plan.warnings?.length>0&&<div role="alert">{modal.plan.warnings.map((text,i)=><p key={i}>{text}</p>)}</div>}
     </Modal>}
     {modal?.kind==='cancel'&&<Modal title="Отменить подготовку?" onClose={()=>setModal(null)} actions={<><Button onClick={()=>setModal(null)}>Продолжить работу</Button><Button primary onClick={()=>{setModal(null);call('cancel')}}>Отменить подготовку</Button></>}><p>Журнал сохранится. Таблица не изменится.</p></Modal>}

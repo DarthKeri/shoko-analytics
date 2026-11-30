@@ -27,6 +27,37 @@ class StartupDiagnosticsTests(unittest.TestCase):
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn('УСПЕШНО: ядро приложения запущено.',result.stdout.decode('utf-8'))
 
+    @unittest.skipUnless(os.name == 'nt', 'NTFS internet-zone streams')
+    def test_internet_mark_is_detected_without_modifying_dll_or_exposing_urls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); (root/'runtime').mkdir()
+            dll = root/'runtime/Python.Runtime.dll'; dll.write_bytes(b'unchanged dll bytes')
+            ads = Path(str(dll) + ':Zone.Identifier')
+            ads.write_text('[ZoneTransfer]\nZoneId=3\nHostUrl=https://private.example/?token=private-value',encoding='utf-8')
+            content = dll.read_bytes(); mark = ads.read_bytes(); output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertFalse(diagnostic.check_file_zones(root))
+            self.assertIn('runtime/Python.Runtime.dll',output.getvalue())
+            self.assertIn('Разблокировать',output.getvalue())
+            self.assertNotIn('private.example',output.getvalue())
+            self.assertNotIn('private-value',output.getvalue())
+            self.assertEqual(dll.read_bytes(),content)
+            self.assertEqual(ads.read_bytes(),mark)
+            with self.assertRaisesRegex(RuntimeError,'Windows'):
+                diagnostic.require_unblocked(root)
+            ads.write_text('[ZoneTransfer]\nZoneId=2',encoding='utf-8')
+            self.assertEqual(diagnostic.zone_findings(root),([],[],1))
+
+    @unittest.skipUnless(os.name == 'nt', 'NTFS internet-zone streams')
+    def test_malformed_zone_is_reported_as_unreadable_not_success(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp); dll=root/'ShokoAnalytics.exe';dll.write_bytes(b'x')
+            Path(str(dll)+':Zone.Identifier').write_text('unexpected',encoding='utf-8')
+            marked,errors,count=diagnostic.zone_findings(root)
+            self.assertEqual(marked,[]);self.assertEqual(count,1);self.assertEqual(len(errors),1)
+            with self.assertRaisesRegex(RuntimeError,'Не удалось проверить'):
+                diagnostic.require_unblocked(root)
+
     def test_credentials_urls_and_user_home_are_redacted(self):
         secrets = ["client_secret='secret-1'", '"refresh_token": "secret-2"',
                    'Authorization: Bearer secret-3', 'password=secret-4',
@@ -127,7 +158,7 @@ class LauncherReportTests(unittest.TestCase):
         (self.app/'app').mkdir(parents=True); (self.app/'runtime').mkdir()
         shutil.copy2(self.exe,self.app/'ShokoAnalytics.exe')
         for p in self.runtime.iterdir():
-            if p.is_file() and p.suffix.lower() in ('.exe','.dll','.zip','._pth'):
+            if p.is_file() and p.suffix.lower() in ('.exe','.dll','.pyd','.zip','._pth'):
                 shutil.copy2(p,self.app/'runtime'/p.name)
         for name in ('bootstrap.py','startup_diagnostics.py'):
             shutil.copy2(ROOT/name,self.app/'app'/name)
@@ -148,6 +179,16 @@ class LauncherReportTests(unittest.TestCase):
         self.assertIn('nonexistent_shoko_startup_module',text)
         self.assertIn('0x00000001',text)
         self.assertIn('Загрузка точки входа',text)
+
+    def test_launcher_reports_marked_library_before_loading_application(self):
+        dll=self.app/'runtime/blocked-test.dll';dll.write_bytes(b'diagnostic fixture')
+        Path(str(dll)+':Zone.Identifier').write_text('[ZoneTransfer]\nZoneId=3',encoding='utf-8')
+        code,reports=self.launch("raise AssertionError('application must not load')\n")
+        self.assertNotEqual(code,0)
+        text=reports[0].read_text(encoding='utf-8-sig')
+        self.assertIn('Разблокировать',text)
+        self.assertIn('blocked-test.dll',text)
+        self.assertNotIn('AssertionError',text)
 
     def test_missing_python_is_reported_without_running_python(self):
         (self.app/'runtime/pythonw.exe').unlink()

@@ -106,6 +106,22 @@ class BackupHighlightTests(unittest.TestCase):
         with self.assertRaises(AppError):adapter.highlight_backups(plan,result,copies)
         self.assertEqual(adapter.request.call_count,1)
 
+    def test_optional_highlight_failure_is_warning_without_retry(self):
+        plan,result,copies=fixture();plan['changes']=[dict(sheet='Old',row=2,col=2,after=20)]
+        for replies,call_count in (([AppError('network')],1),([{},dict(sheets=[])],2)):
+            with self.subTest(call_count=call_count):
+                adapter=object.__new__(GoogleTarget);adapter.request=Mock(side_effect=replies)
+                adapter.highlight_backups_optional(plan,result,copies)
+                self.assertEqual(len(adapter.formatting_warnings),1)
+                self.assertEqual(adapter.request.call_count,call_count)
+
+    def test_optional_highlight_success_has_no_warning(self):
+        plan,result,copies=fixture()
+        adapter=object.__new__(GoogleTarget);adapter.request=Mock()
+        adapter.highlight_backups_optional(plan,result,copies)
+        self.assertEqual(adapter.formatting_warnings,[])
+        adapter.request.assert_not_called()
+
     def test_zero_change_does_not_issue_format_requests(self):
         plan,result,copies=fixture();adapter=object.__new__(GoogleTarget);adapter.request=Mock()
         adapter.highlight_backups(plan,result,copies);adapter.request.assert_not_called()

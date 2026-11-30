@@ -24,7 +24,7 @@ class PackagingTests(unittest.TestCase):
             path = self.candidate / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(('synthetic ' + name).encode())
-        self.manifest = {'version': '0.1.0', 'format': 'python-folder', 'files': {name: package.checksum(self.candidate / name) for name in self.files}}
+        self.manifest = {'version': package.VERSION, 'format': 'python-folder', 'files': {name: package.checksum(self.candidate / name) for name in self.files}}
         self.save_manifest()
         self.override = patch.object(package, 'ROOT', self.root)
         self.override.start()
@@ -36,6 +36,75 @@ class PackagingTests(unittest.TestCase):
     def save_manifest(self):
         (self.candidate / 'build-manifest.json').write_text(json.dumps(self.manifest), encoding='utf-8')
 
+    def load_installer(self):
+        spec = importlib.util.spec_from_file_location('build_installer', Path(__file__).resolve().parent.parent / 'tools/build_installer.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_installer_rejects_private_configuration_even_when_manifest_is_valid(self):
+        name='app/assets/oauth-desktop.json'
+        path=self.candidate/name;path.parent.mkdir(parents=True);path.write_text('synthetic private config')
+        self.manifest['files'][name]=package.checksum(path);self.save_manifest()
+        with self.assertRaisesRegex(ValueError,'Private data'):
+            self.load_installer().prepare(self.candidate,self.root/'setup')
+
+    def add_employee_config(self, extra=None, name='app/assets/oauth-desktop.json'):
+        configuration = {'installed': {'client_id': 'synthetic.apps.googleusercontent.com',
+            'client_secret': 'synthetic', 'auth_uri': 'https://accounts.google.com/o/oauth2/auth',
+            'token_uri': 'https://oauth2.googleapis.com/token'}}
+        if extra:
+            configuration.update(extra)
+        path = self.candidate / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(configuration), encoding='utf-8')
+        self.manifest['files'][name] = package.checksum(path)
+        self.save_manifest()
+
+    def test_employee_installer_requires_explicit_mode(self):
+        self.add_employee_config()
+        with self.assertRaisesRegex(ValueError, 'Private data'):
+            self.load_installer().prepare(self.candidate, self.root/'public')
+        _, include = self.load_installer().prepare(self.candidate, self.root/'private', employee_build=True)
+        self.assertIn('oauth-desktop.json', include.read_text(encoding='utf-8-sig'))
+
+    def test_employee_installer_requires_google_client(self):
+        with self.assertRaisesRegex(ValueError, 'requires embedded'):
+            self.load_installer().prepare(self.candidate, self.root/'setup', employee_build=True)
+
+    def test_employee_installer_rejects_tokens_in_client(self):
+        self.add_employee_config({'refresh_token': 'synthetic-user-token'})
+        with self.assertRaisesRegex(ValueError, 'normalized Desktop'):
+            self.load_installer().prepare(self.candidate, self.root/'setup', employee_build=True)
+
+    def test_employee_installer_still_rejects_user_files(self):
+        self.add_employee_config()
+        for name in ('app/settings.local.json', 'app/sessions/google.vault', 'app/export.xlsx', 'app/credentials.json', 'app/other/oauth-desktop.json'):
+            with self.subTest(name=name):
+                path = self.candidate/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('synthetic private data')
+                self.manifest['files'][name] = package.checksum(path)
+                self.save_manifest()
+                with self.assertRaisesRegex(ValueError, 'Private data'):
+                    self.load_installer().prepare(self.candidate, self.root/'setup', employee_build=True)
+                del self.manifest['files'][name]
+                path.unlink()
+                self.save_manifest()
+
+    def test_installer_rejects_damaged_payload_before_compilation(self):
+        (self.candidate/'runtime/python.exe').write_bytes(b'damaged')
+        with self.assertRaisesRegex(ValueError,'Build file changed'):
+            self.load_installer().prepare(self.candidate,self.root/'setup')
+
+    def test_installer_lists_only_verified_files_in_separate_build_directory(self):
+        build_id,include=self.load_installer().prepare(self.candidate,self.root/'setup')
+        lines=include.read_text(encoding='utf-8-sig').splitlines()
+        self.assertEqual(len(lines),len(self.files)+1)
+        self.assertTrue(all('{app}\\builds\\'+build_id in line for line in lines))
+        self.assertTrue(all('ignoreversion' in line for line in lines))
+        self.assertNotIn('recursesubdirs',include.read_text(encoding='utf-8-sig'))
+
     def test_public_assets_never_copy_ignored_local_oauth_or_credentials(self):
         source = self.root / 'private-assets'
         source.mkdir()
@@ -46,7 +115,7 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual({p.name for p in destination.iterdir()}, {'shoko.ico', 'launcher.manifest', 'windows-version.txt'})
 
     def test_verified_distribution_requires_all_recorded_files(self):
-        self.assertEqual(package.verify(self.candidate)['version'], '0.1.0')
+        self.assertEqual(package.verify(self.candidate)['version'], package.VERSION)
         (self.candidate / 'app/main.py').write_text('changed')
         with self.assertRaisesRegex(ValueError, 'Build file changed'):
             package.verify(self.candidate)
@@ -107,12 +176,12 @@ class PackagingTests(unittest.TestCase):
         cache.parent.mkdir()
         cache.write_bytes(b'generated by test subprocess')
         package.publish(argparse.Namespace(candidate=self.candidate))
-        self.assertEqual(package.verify(output)['version'], '0.1.0')
+        self.assertEqual(package.verify(output)['version'], package.VERSION)
         self.assertFalse(cache.exists())
         previous = list((self.root / 'build').glob('previous-distribution-*'))
         self.assertEqual(len(previous), 1)
         self.assertEqual((previous[0] / 'old.txt').read_text(), 'previous')
-        archive = self.root / 'dist/ShokoAnalytics-0.1.0-Windows.zip'
+        archive = self.root / ('dist/ShokoAnalytics-' + package.VERSION + '-Windows.zip')
         with ZipFile(archive) as zipped:
             self.assertIsNone(zipped.testzip())
             self.assertEqual(zipped.read('ShokoAnalytics/app/main.py'), b'synthetic app/main.py')

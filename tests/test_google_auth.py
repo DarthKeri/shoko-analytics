@@ -34,7 +34,7 @@ def credentials(scopes=None):
 
 
 def fake_protect(value, decrypt=False):
-    # Tests never store real credentials; production DPAPI is checked in a subprocess.
+    # Tests never store real credentials; production Windows storage is checked in a subprocess.
     return bytes(byte ^ 0x5A for byte in value)
 
 
@@ -167,6 +167,29 @@ class GoogleAuthTests(unittest.TestCase):
         with self.assertRaisesRegex(AppError, 'другой OAuth'):
             self.auth.load(str(self.path))
 
+    def test_legacy_ciphertext_migrates_unchanged_and_login_survives(self):
+        self.save()
+        before = self.auth.vault.read_bytes()
+        self.auth.vault.rename(self.auth.legacy_vault)
+        auth = GoogleAuth(self.store)
+        self.assertEqual(auth.vault.name, 'google-session.json')
+        self.assertEqual(auth.vault.read_bytes(), before)
+        self.assertFalse(auth.legacy_vault.exists())
+        self.assertEqual(auth.load(str(self.path))['email'], 'fixture@example.test')
+        self.assertNotIn('fixture-refresh-token', auth.vault.read_text())
+
+    def test_existing_new_session_wins_and_disconnect_clears_both(self):
+        self.save()
+        before = self.auth.vault.read_bytes()
+        self.auth.legacy_vault.write_bytes(b'old-invalid-fixture')
+        auth = GoogleAuth(self.store)
+        self.assertEqual(auth.vault.read_bytes(), before)
+        self.assertEqual(auth.load(str(self.path))['email'], 'fixture@example.test')
+        auth.disconnect()
+        self.assertFalse(auth.vault.exists())
+        self.assertFalse(auth.legacy_vault.exists())
+        self.assertFalse(GoogleAuth(self.store).vault.exists())
+
     def test_disconnect_removes_local_login(self):
         self.save()
         self.auth.disconnect()
@@ -233,6 +256,41 @@ class GoogleAuthTests(unittest.TestCase):
         self.connect()
         self.assertEqual(self.auth.load(str(self.path))['email'], 'fixture@example.test')
 
+    def test_connect_then_ui_polling_does_not_decrypt_just_saved_token(self):
+        with patch('shoko.google_auth.protect', side_effect=fake_protect) as crypto:
+            self.connect()
+            config = {'google_auth_mode': 'oauth', 'google_oauth_client': str(self.path)}
+            for _ in range(120):
+                status = self.auth.status(config)
+                self.assertTrue(status['connected'])
+                self.assertEqual(status['email'], 'fixture@example.test')
+            self.assertEqual(crypto.call_count, 1)  # Only DPAPI encryption on save.
+            self.assertFalse(crypto.call_args.kwargs.get('decrypt', False))
+            for secret in ('fixture-access-token', 'fixture-refresh-token', 'fixture-client-secret'):
+                self.assertNotIn(secret, json.dumps(self.auth._status_value))
+            self.auth.session(config).close()
+            self.assertEqual(crypto.call_count, 2)  # Real access still validates DPAPI.
+            self.assertTrue(crypto.call_args.kwargs['decrypt'])
+
+    def test_connected_public_cache_revalidates_after_restart_or_vault_change(self):
+        self.connect()
+        config = {'google_auth_mode': 'oauth', 'google_oauth_client': str(self.path)}
+        with patch('shoko.google_auth.protect', side_effect=fake_protect) as crypto:
+            self.assertTrue(GoogleAuth(self.store).status(config)['connected'])
+            self.assertEqual(crypto.call_count, 1)
+        self.auth.vault.write_text('{"dpapi":"invalid"}', encoding='utf-8')
+        self.assertFalse(self.auth.status(config)['connected'])
+        with self.assertRaises(AppError): self.auth.session(config)
+
+    def test_connect_cache_cannot_survive_client_change_or_disconnect(self):
+        self.connect()
+        config = {'google_auth_mode': 'oauth', 'google_oauth_client': str(self.path)}
+        self.configuration['installed']['client_secret'] = 'changed-client'
+        self.path.write_text(json.dumps(self.configuration), encoding='utf-8')
+        self.assertFalse(self.auth.status(config)['connected'])
+        self.auth.disconnect()
+        self.assertFalse(self.auth.status(config)['connected'])
+
     def test_denied_consent_never_saves_login(self):
         with self.assertRaisesRegex(AppError, 'отменён'):
             self.connect(response_error=True)
@@ -265,8 +323,8 @@ class GoogleAuthTests(unittest.TestCase):
         self.assertFalse(self.auth.vault.exists())
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows DPAPI')
-    def test_real_dpapi_roundtrip_in_isolated_process(self):
-        code = "from shoko.google_auth import protect; value=b'fixture-only'; encrypted=protect(value); assert encrypted!=value; assert protect(encrypted,decrypt=True)==value"
+    def test_real_windows_storage_roundtrip_in_isolated_process(self):
+        code = "import sys; sys.path.insert(0," + repr(str(Path(__file__).resolve().parents[1])) + "); from shoko.google_auth import protect;  value=b'fixture-only'; encrypted=protect(value)\ntry:\n assert encrypted!=value; assert protect(encrypted,decrypt=True)==value\nfinally: pass"
         result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
 

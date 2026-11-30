@@ -109,7 +109,37 @@ class RtfRulesTests(unittest.TestCase):
     def test_split_prices_validate_headers_before_reading_any_prices(self):
         for col,value in ((1,'не год'),(3,'новый водитель'),(4,'действующий водитель')):
             rows=self.split_prices();rows[7][col]=value
-            with self.subTest(col=col),self.assertRaisesRegex(AppError,'A8:E8'):
+            with self.subTest(col=col),self.assertRaisesRegex(AppError,'Приказ цен:'):
+                price_values(rows)
+
+    @staticmethod
+    def november_prices():
+        rows = RtfRulesTests.split_prices()
+        rows[7] = ['Автомобиль', 'год выпуска', 'доп.признак',
+                   'действующий водитель, руб.', 'изменения действующий (+)',
+                   'новый водитель, руб.', 'изменения новый (+)']
+        rows[8:] = [r[:4] + [99999, r[4], -99999] for r in rows[8:]]
+        return rows
+
+    def test_november_prices_use_F_and_D_never_delta_E_or_G(self):
+        parsed = price_table(self.november_prices())
+        self.assertEqual(parsed['columns'], (5, 3))
+        self.assertEqual(parsed['values'], price_values(self.split_prices()))
+        target = [[], ['Эконом', 'Kia Rio', 2021, '-', '-', 0, 0, 77]]
+        result, matched = apply_prices(self.november_prices(), target)
+        self.assertEqual(matched, 1)
+        self.assertEqual(result[1], ['Эконом', 'Kia Rio', 2021, '-', '-', 1500, 2400, 77])
+
+    def test_november_prices_missing_duplicate_or_uncached_price_blocks(self):
+        for bad_header in ('изменения новый (+)', 'новый водитель, процент'):
+            rows = self.november_prices(); rows[7][5] = bad_header
+            with self.subTest(header=bad_header), self.assertRaises(AppError):
+                price_values(rows)
+        rows = self.november_prices(); rows[7].append('новый водитель, руб.')
+        with self.assertRaisesRegex(AppError, 'найдено 2'): price_values(rows)
+        for col in (3, 5):
+            rows = self.november_prices(); rows[8][col] = '#Нет сохранённого результата формулы'
+            with self.subTest(col=col), self.assertRaisesRegex(AppError, 'результата формулы'):
                 price_values(rows)
 
     def test_split_prices_reject_duplicate_keys_bad_years_and_missing_formula_cache(self):
@@ -173,6 +203,30 @@ class RtfRulesTests(unittest.TestCase):
         self.assertEqual(after[TARGET],original);self.assertEqual(info['garage']['empty_links'],12)
         self.assertEqual(info['garage']['links'],0);self.assertEqual(info['derived'],[])
         self.assertEqual(after['Гараж 14.10.2026'][1][15],1500)
+
+    def test_whitespace_JO_is_preserved_and_skipped_without_hiding_invalid_values(self):
+        for blank in (' ', '   ', '\t', '\r\n', '\u00a0', ' \t\u00a0\n'):
+            with self.subTest(blank=repr(blank)):
+                before=snapshot()
+                for key in ('raw','values'):
+                    before['sheets'][TARGET][key][1][12]=blank
+                original=copy.deepcopy(before)
+                after={TARGET:copy.deepcopy(before['sheets'][TARGET]['values'])}
+                info=prepare_garage(before,after,csv_rows(),date(2026,10,14),update_links=False)
+                self.assertEqual(before,original)
+                self.assertEqual(after[TARGET],original['sheets'][TARGET]['values'])
+                self.assertEqual(info['garage']['empty_links'],1)
+                self.assertEqual(info['garage']['links'],11)
+                self.assertFalse(any(d['row']==2 and d['col']==13 for d in info['derived']))
+                self.assertTrue(any(d['row']==2 and d['col']==13 and d['value']==blank for d in info['preserved']))
+                self.assertEqual(after['Гараж 14.10.2026'][1][15],1500)
+        for invalid in (' bad ', 0, '0', '=UNKNOWN()', '=IF(1;" ";" ")'):
+            with self.subTest(invalid=invalid):
+                before=snapshot()
+                before['sheets'][TARGET]['raw'][1][12]=invalid
+                before['sheets'][TARGET]['values'][1][12]=' '
+                with self.assertRaisesRegex(AppError,'J:O'):
+                    prepare_garage(before,{TARGET:copy.deepcopy(before['sheets'][TARGET]['values'])},csv_rows(),date(2026,10,14),update_links=False)
 
     def test_existing_IF_and_IFERROR_links_are_preserved_and_evaluated(self):
         before=snapshot();name='Гараж 25.08.2026'
@@ -379,6 +433,26 @@ class DocxEngineTests(unittest.TestCase):
         self.assertEqual(self.prepare('prices')['changes'],[])
         self.assertEqual(file_hash(self.paths['prices']),source_hash)
 
+
+    def test_november_price_status_prepare_backup_write_and_repeat(self):
+        from openpyxl import Workbook
+        workbook = Workbook(); workbook.active.title = 'цены_05.11.26'
+        for row in RtfRulesTests.november_prices(): workbook.active.append(row)
+        workbook.active.append(['Volkswagen POLO', 2019, None, 2000, 99999, 1200, -99999])
+        old = workbook.create_sheet('цены_30.10.26')
+        for row in RtfRulesTests.split_prices(): old.append(row)
+        workbook.save(self.paths['prices']); workbook.close()
+        before = file_hash(self.paths['prices'])
+        _, _, status = docx_sources.prices(self.engine.config(), date(2026, 11, 11))
+        self.assertIn('цены_05.11.26', status)
+        self.assertIn('F → F, D → G', status)
+        plan = self.prepare('prices')
+        self.assertEqual(plan['after'][TARGET][1][5:7], [1200, 2000])
+        self.assertFalse(self.engine.store.copies())
+        self.write(plan)
+        self.assertEqual(len(self.engine.store.copies()), 1)
+        self.assertEqual(self.prepare('prices')['changes'], [])
+        self.assertEqual(file_hash(self.paths['prices']), before)
 
     def test_broken_workbook_has_clear_source_error(self):
         Path(self.paths['prices']).write_text('not an Excel archive',encoding='utf-8')

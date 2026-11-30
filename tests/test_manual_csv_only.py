@@ -27,7 +27,7 @@ class ManualCsvOnlyTests(unittest.TestCase):
             try:
                 paths=fixtures(Path(folder)/'files');engine.save_settings(dict(paths,csv='',telegram_mode='web',telegram_bot='@old'))
                 with patch.object(engine,'launch') as launch:
-                    with self.assertRaisesRegex(AppError,'CSV Гаража'):engine.prepare('',paths['last_date'])
+                    with self.assertRaisesRegex(AppError,'Выгрузка Гаража'):engine.prepare('',paths['last_date'])
                     launch.assert_not_called()
                 self.assertIsNone(engine.plan);self.assertEqual(engine.store.copies(),[])
             finally:engine.close()
