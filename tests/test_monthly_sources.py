@@ -65,7 +65,7 @@ class MonthlySourcesTests(unittest.TestCase):
         for month in range(1,13):
             path=self.root/f'Начисление_{month:02d}-27.xlsx'
             path.write_bytes(b'synthetic file for path resolution')
-            self.assertEqual(Path(docx_sources.monthly_path(config,date(2027,month,19),date(2027,month,20))),path)
+            self.assertTrue(Path(docx_sources.monthly_path(config,date(2027,month,19),date(2027,month,20))).samefile(path))
         self.assertTrue(config['drivers'].endswith('10-26.xlsx'))
 
     def test_fleet_crosses_months_using_the_same_folder_mask(self):
@@ -87,7 +87,7 @@ class MonthlySourcesTests(unittest.TestCase):
         expected=archive/'Начисление_12-26.xlsx';expected.touch()
         config={'drivers':str(self.root/'Начисление_11-26.xlsx'),
                 'drivers_previous':str(archive/'Начисление_09-26.xlsx')}
-        self.assertEqual(Path(docx_sources.monthly_path(config,date(2026,12,31),date(2027,1,9))),expected)
+        self.assertTrue(Path(docx_sources.monthly_path(config,date(2026,12,31),date(2027,1,9))).samefile(expected))
 
     def test_generic_filename_and_explicit_templates_are_preserved(self):
         for path in ['drivers.xlsx','folder/Начисление_{month}-{yy}.xlsx','{year}/book-{month}.xlsx']:
@@ -145,7 +145,7 @@ class MonthlySourcesTests(unittest.TestCase):
         config={'drivers':selected}
         for moment,processing,expected in [(date(2026,11,19),date(2026,11,20),november),
             (date(2026,12,31),date(2027,1,1),december),(date(2027,1,1),date(2027,1,2),january)]:
-            self.assertEqual(Path(docx_sources.monthly_path(config,moment,processing)),expected)
+            self.assertTrue(Path(docx_sources.monthly_path(config,moment,processing)).samefile(expected))
         oldmask=selected.replace('Начисление_10-26','Начисление_{month}-{yy}')
         self.assertEqual(docx_sources.monthly_template(oldmask),docx_sources.monthly_template(selected))
 
