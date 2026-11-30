@@ -4,12 +4,13 @@ from datetime import datetime, timezone, timedelta
 from .storage import AppError, digest
 
 
-def planned_backups(before, changes, operations, moment=None, derived=()):
-    if not changes and not operations:
+def planned_backups(before, changes, operations, moment=None, derived=(), structural=()):
+    if not changes and not operations and not structural:
         return []
     renamed = {op['target']: op['source'] for op in operations if op['kind'] == 'rename'}
     touched = {renamed.get(c['sheet'], c['sheet']) for c in changes}
     touched.update(op['source'] for op in operations if op['kind'] == 'rename')
+    touched.update(structural)
     for expected in derived:
         source = before['sheets'].get(expected['sheet'], {}).get('values', [])
         r, c = expected['row'] - 1, expected['col'] - 1
@@ -144,6 +145,9 @@ def highlight_ranges(plan, source_name, result=None):
     for change in plan['changes']:
         if change['sheet']==active_name:
             direct.setdefault(change['row']-1,set()).add(change['col']-1)
+    for move in plan.get('row_moves', []):
+        if move['sheet'] == source_name:
+            direct.setdefault(move['source_row'] - 1, set()).update(range(source['cols']))
     old=source['values']
     def value(matrix,r,c):return matrix[r][c] if r<len(matrix) and c<len(matrix[r]) else ''
     for expected in plan.get('derived',[]):

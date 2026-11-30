@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent.parent
-VERSION = '0.1.0'
+VERSION = '1.1.4'
 PYTHON_VERSION = '3.13.16'
 PYTHON_SHA256 = '97dae5274cc54867065e8d5a3226e48c35017ed332a0fdb0e27d5b5821961297'
 PYTHON_URL = 'https://www.python.org/ftp/python/3.13.16/python-3.13.16-embed-amd64.zip'
@@ -98,7 +98,7 @@ def assemble(args):
     forbidden = {'.vault', '.xlsx', '.xls', '.csv', '.session'}
     files = sorted(p for p in candidate.rglob('*') if p.is_file())
     for path in files:
-        if path.suffix.lower() in forbidden or path.name == 'settings.local.json':
+        if path.suffix.lower() in forbidden or path.name in {'settings.local.json', 'google-session.json'}:
             raise ValueError('User data must not be included: ' + path.name)
     manifest = {'product': 'Shoko Analytics', 'version': VERSION, 'format': 'python-folder',
                 'python': {'version': PYTHON_VERSION, 'url': PYTHON_URL, 'archive_sha256': PYTHON_SHA256},

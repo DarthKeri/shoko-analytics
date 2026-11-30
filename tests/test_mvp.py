@@ -164,8 +164,12 @@ class EngineTests(unittest.TestCase):
 
 
 class RulesTests(unittest.TestCase):
-    def test_live_id_blocked_even_when_allowlisted(self):
-        with self.assertRaises(AppError):guard_target({'target_mode':'google','target':LIVE_ID,'allowed_targets':[LIVE_ID]})
+    def test_original_table_requires_explicit_edit_permission(self):
+        with self.assertRaisesRegex(AppError, 'Разрешено редактирование'):
+            guard_target({'target_mode':'google','target':LIVE_ID,'allowed_targets':[]})
+        self.assertEqual(guard_target({'target_mode':'google','target':LIVE_ID,'allowed_targets':[LIVE_ID]}), LIVE_ID)
+        with self.assertRaises(AppError):
+            guard_target({'target_mode':'google','target':LIVE_ID,'allowed_targets':['another-table']})
 
     def test_test_copy_confirmation_required(self):
         with self.assertRaises(AppError):guard_target({'target_mode':'local','target':'C:/qa.xlsx','allowed_targets':[]})

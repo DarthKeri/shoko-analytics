@@ -1,4 +1,4 @@
-"""Desktop Google OAuth: external browser, PKCE, loopback state and DPAPI vault."""
+"""Desktop Google OAuth: browser, PKCE, and Windows DPAPI protected storage."""
 import base64
 import hmac
 import json
@@ -25,7 +25,7 @@ AUTH_URIS = {'https://accounts.google.com/o/oauth2/auth', 'https://accounts.goog
 
 def client_source_path(path=''):
     # An installed Desktop OAuth client identifies the app, never the user.
-    # Builds may include this configuration; user tokens stay in the DPAPI vault.
+    # Builds may include this configuration; user tokens stay in Windows protected storage.
     return Path(path).expanduser() if path else Path(__file__).resolve().parent.parent / 'assets' / 'oauth-desktop.json'
 
 
@@ -135,13 +135,20 @@ class SavedSession(AuthorizedSession):
                         latest = None  # Never restore a disconnected or replaced login.
                     if latest and all(latest.get(k) == self.saved.get(k) for k in ('email', 'client_fingerprint')):
                         latest['credentials'] = json.loads(self.credentials.to_json())
-                        self.owner.save(latest)
+                        self.owner.save(latest, path=self.path)
 
 
 class GoogleAuth:
     def __init__(self, store):
         self.store = store
-        self.vault = store.root / 'sessions' / 'google.vault'
+        self.vault = store.root / 'sessions' / 'google-session.json'
+        self.legacy_vault = store.root / 'sessions' / 'google.vault'
+        # Rename ciphertext only: no decryption or plaintext migration.
+        if not self.vault.exists() and self.legacy_vault.exists():
+            try:
+                self.legacy_vault.rename(self.vault)
+            except OSError:
+                raise AppError('Не удалось перенести сохранённый вход Google. Закройте другие окна приложения и проверьте доступ к рабочей папке.') from None
         self.lock = threading.RLock()
         # Public UI state contains no credentials. Do not decrypt the secret vault
         # on every 1.5-second UI poll; real operations still call load() directly.
@@ -161,11 +168,42 @@ class GoogleAuth:
     def _clear_status(self):
         self._status_key = self._status_value = None
 
-    def save(self, value):
+    def save(self, value, path=None):
         with self.lock:
             encrypted = protect(json.dumps(value, ensure_ascii=False).encode('utf-8'))
             atomic_json(self.vault, {'format': 1, 'dpapi': base64.b64encode(encrypted).decode('ascii')})
             self._clear_status()
+            # The successful OAuth flow already verified this account. Keep only
+            # its public card in memory, without immediately decrypting its token
+            # again for UI polling. Real session/identity operations still load
+            # and validate protected storage; restart and file changes invalidate it.
+            if path is not None:
+                try:
+                    info = value['credentials']
+                    valid = (value.get('client_fingerprint') == digest(client_config(path))
+                             and info.get('refresh_token') and info.get('token_uri') == TOKEN_URI
+                             and set(SCOPES).issubset(info.get('scopes', [])))
+                    if valid:
+                        result = self._public_account(value)
+                        self._client_status(result, path)
+                        self._status_key, self._status_value = self._status_signature(path), result
+                except (AppError, KeyError, TypeError):
+                    pass  # Status must validate uncertain input through load().
+
+    @staticmethod
+    def _public_account(saved):
+        return {'connected': True, 'email': saved['email'], 'name': saved.get('name', ''),
+                'avatar': saved.get('avatar', ''), 'profile_loaded': bool(saved.get('profile_loaded')),
+                'message': 'Вход сохранён'}
+
+    @staticmethod
+    def _client_status(result, path):
+        for key, source in (('client_configured', path), ('built_in_client', '')):
+            try:
+                client_config(source)
+                result[key] = True
+            except AppError:
+                result[key] = False
 
     def load(self, path):
         expected = digest(client_config(path))
@@ -174,7 +212,8 @@ class GoogleAuth:
         try:
             with self.lock:
                 envelope = json.loads(self.vault.read_text(encoding='utf-8'))
-                data = json.loads(protect(base64.b64decode(envelope['dpapi'], validate=True), decrypt=True))
+                field = 'dpapi'
+                data = json.loads(protect(base64.b64decode(envelope[field], validate=True), decrypt=True))
             if data.get('client_fingerprint') != expected:
                 raise AppError('Выбран другой OAuth-клиент Google. Войдите в аккаунт заново.')
             info = data['credentials']
@@ -196,19 +235,10 @@ class GoogleAuth:
                 return dict(self._status_value)
             try:
                 saved = self.load(path)
-                result = {'connected': True, 'email': saved['email'], 'name': saved.get('name', ''), 'avatar': saved.get('avatar', ''), 'profile_loaded': bool(saved.get('profile_loaded')), 'message': 'Вход сохранён'}
+                result = self._public_account(saved)
             except AppError as exc:
                 result = {'connected': False, 'email': '', 'message': str(exc)}
-            try:
-                client_config(path)
-                result['client_configured'] = True
-            except AppError:
-                result['client_configured'] = False
-            try:
-                client_config()
-                result['built_in_client'] = True
-            except AppError:
-                result['built_in_client'] = False
+            self._client_status(result, path)
             self._status_key, self._status_value = key, result
             return dict(result)
 
@@ -236,7 +266,7 @@ class GoogleAuth:
                 saved = self.load(config.get('google_oauth_client', ''))
                 if user.get('emailAddress') != saved['email']:
                     raise AppError('Google-аккаунт изменился. Повторите подключение.')
-                self.save(dict(saved, name=user.get('displayName', ''), avatar=avatar, profile_loaded=True))
+                self.save(dict(saved, name=user.get('displayName', ''), avatar=avatar, profile_loaded=True), path=config.get('google_oauth_client', ''))
         return self.status(config)
 
     def identity(self, config):
@@ -245,6 +275,7 @@ class GoogleAuth:
 
     def disconnect(self):
         with self.lock:
+            self.legacy_vault.unlink(missing_ok=True)
             self.vault.unlink(missing_ok=True)
             self._clear_status()
 
@@ -304,7 +335,9 @@ class GoogleAuth:
                 info = json.loads(credentials.to_json())
                 info['scopes'] = list(granted)
                 from .google_library import avatar_data
-                self.save({'credentials': info, 'email': email, 'client_fingerprint': fingerprint, 'name': user.get('displayName', ''), 'avatar': avatar_data(user.get('photoLink')), 'profile_loaded': True})
+                self.store.log('INFO', 'Google: аккаунт подтверждён; сохраняем защищённый вход.')
+                self.save({'credentials': info, 'email': email, 'client_fingerprint': fingerprint, 'name': user.get('displayName', ''), 'avatar': avatar_data(user.get('photoLink')), 'profile_loaded': True}, path=path)
+                self.store.log('INFO', 'Google: вход сохранён; карточка аккаунта подготовлена без повторной расшифровки токенов.')
                 return {'connected': True, 'email': email}
             except AppError:
                 raise

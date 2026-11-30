@@ -234,16 +234,28 @@ def target_rows(rows):
     return result
 
 
+def split_price_columns(header):
+    """Find unique price roles; change/delta columns are never price sources."""
+    fields = [normalize_text(value) for value in header]
+    if fields[:3] != ['автомобиль', 'год выпуска', 'доп.признак']:
+        raise AppError('Приказ цен: проверьте заголовки A8:C8: автомобиль, год выпуска, доп.признак.')
+    result = []
+    for title in ('новый водитель', 'действующий водитель'):
+        matches = [i for i, value in enumerate(fields) if i >= 3
+                   and re.fullmatch(re.escape(title) + r'(?:,?\s*руб\.?)?', value)]
+        if len(matches) != 1:
+            raise AppError(f'Приказ цен: в строке 8 нужна ровно одна колонка «{title}» с ценой в рублях; найдено {len(matches)}. Колонки «изменения» не используются.')
+        result.append(matches[0])
+    return tuple(result)
+
+
 def price_layout(rows):
-    """Identify the current split-column order without guessing price columns."""
+    """Identify the split-column order without guessing price columns."""
     header = rows[7] if len(rows) > 7 else []
-    fields = [normalize_text(cell(header, col)) for col in range(5)]
+    fields = [normalize_text(cell(header, col)) for col in range(3)]
     split = fields[0] == 'автомобиль' or fields[1] == 'год выпуска' or fields[2] == 'доп.признак'
     if split:
-        if not (fields[:3] == ['автомобиль', 'год выпуска', 'доп.признак']
-                and fields[3].startswith('действующий водитель')
-                and fields[4].startswith('новый водитель')):
-            raise AppError('Приказ цен: проверьте заголовки A8:E8: автомобиль, год выпуска, доп.признак, действующий водитель, новый водитель.')
+        split_price_columns(header)
         return 'split'
     return 'rtf'
 
@@ -265,6 +277,7 @@ def split_price_mapping():
 def price_table(rows):
     layout = price_layout(rows)
     result = {}; unmapped = []
+    columns = split_price_columns(rows[7]) if layout == 'split' else (2, 1)
     aliases = split_price_mapping() if layout == 'split' else {}
     stop = len(rows) if layout == 'split' else min(73, len(rows))
     for index in range(8, stop):
@@ -282,7 +295,6 @@ def price_table(rows):
             if key is None:
                 unmapped.append(f'A{index+1}: {model} {int(year)}' + (f' ({variant})' if variant else ''))
                 continue
-            columns = (4, 3)  # New driver E -> F; current driver D -> G.
             if key in result:
                 raise AppError(f'Приказ цен, строка {index+1}: повтор модели/года. Уточните дублирующиеся цены.')
         else:
@@ -291,13 +303,12 @@ def price_table(rows):
             key = PRICE_MODEL_MAPPING.get(normalize_text(cell(row, 0)))
             if key is None:
                 continue
-            columns = (2, 1)
         result[key] = [int(numeric(cell(row, column), f'Приказ цен, строка {index+1}')) for column in columns]
     if not result:
         if layout == 'split':
             raise AppError('Приказ цен: в A/B/C первого листа нет моделей/годов из согласованного справочника.')
         raise AppError('Приказ цен: в строках 9–73 первого листа нет моделей из справочника RTF.')
-    return {'layout': layout, 'values': result, 'unmapped': unmapped}
+    return {'layout': layout, 'values': result, 'unmapped': unmapped, 'columns': columns}
 
 
 def price_values(rows):

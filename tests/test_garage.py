@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 from openpyxl import load_workbook
 from shoko.adapters import GoogleTarget, changes_for, LocalTarget
-from shoko.calculation import TARGET, GARAGE, set_cell
+from shoko.calculation import TARGET, GARAGE, set_cell, cell
 from shoko.garage import prepare_garage, comparison_before, formula, normalize_model, ignored, bot_offers, managed_names
 from shoko.storage import AppError, file_hash
 from shoko.engine import Engine
@@ -66,8 +66,8 @@ class GarageTests(unittest.TestCase):
             plan_for(before,csv_rows(model='Toyota Vitz'))
         self.assertEqual(before,original)
 
-    def test_filters_ignore_own_park_gas_manual_other_class(self):
-        for index,value in ((4,'газ'),(5,'механика'),(6,'Автопорт'),(1,'бизнес')):
+    def test_filters_ignore_own_park_gas_manual(self):
+        for index,value in ((4,'газ'),(5,'механика'),(6,'Автопорт')):
             data=csv_rows();data[1][index]=value
             self.assertEqual(bot_offers(data),[])
 
@@ -80,16 +80,20 @@ class GarageTests(unittest.TestCase):
     def test_model_normalization_and_real_exclusions(self):
         for text in ('Volkswagen Polo K','Volkswagen Polo К','Polo К'):
             self.assertEqual(normalize_model(text),'polo')
-        self.assertTrue(ignored(('эконом',normalize_model('Kia Ceed'),'2018')))
-        self.assertTrue(ignored(('комфорт+',normalize_model('Faw Bestune T77'),'2023')))
+        self.assertFalse(ignored(('эконом',normalize_model('Kia Ceed'),'2018')))
+        self.assertFalse(ignored(('комфорт+',normalize_model('Faw Bestune T77'),'2023')))
 
-    def test_cheapest_40_duplicates_preserved_tail_cleared(self):
+    def test_all_duplicates_preserved_beyond_40(self):
         data=csv_rows();data[1:]=[csv_rows(str(p))[1] for p in range(1600,1540,-1)]
         data.append(csv_rows('1500')[1]);data.append(csv_rows('1500')[1])
         plan=plan_for(rows=data)
         prices=plan['after']['Гараж 14.10.2026'][1][15:55]
         self.assertEqual(prices[:2],[1500,1500]);self.assertEqual(len(prices),40)
         self.assertEqual(prices,sorted(prices))
+        from shoko.garage import competitor_columns, summary_value
+        rows=plan['after']['Гараж 14.10.2026']
+        self.assertEqual(len([cell(rows[1],c) for c in competitor_columns(rows) if cell(rows[1],c)!='']),62)
+        self.assertEqual(summary_value(rows,1,14,native=True),62)
 
     def test_guarded_links_clear_prices_but_count_zero(self):
         plan=plan_for()

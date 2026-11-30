@@ -50,3 +50,6 @@ workspace.location.json
 
 # Private per-build Desktop OAuth configuration
 **/oauth-desktop.json
+
+# Encrypted user login must never be published
+**/google-session.json

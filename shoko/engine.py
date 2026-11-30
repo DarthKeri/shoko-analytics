@@ -99,6 +99,9 @@ class Engine:
                 raise AppError('Дождитесь завершения операции перед изменением настроек.')
             previous = self.config()
             candidate = dict(previous, **{k: v for k, v in values.items() if k in CONFIG_KEYS})
+            from .docx_sources import monthly_template
+            for key in ('drivers', 'drivers_previous'):
+                candidate[key] = monthly_template(candidate.get(key, ''))
             if candidate['target_mode'] not in ('local', 'google'):
                 raise AppError('Неверный тип подключения.')
             if candidate['google_auth_mode'] not in ('oauth', 'service_account'):
@@ -154,6 +157,7 @@ class Engine:
                 plan['operation_label'] = self.plan.get('operation_label', '')
                 plan['selected_operations'] = self.plan.get('selected_operations', [])
                 plan['model_rows'] = self.plan.get('model_rows', [])
+                plan['row_moves'] = self.plan.get('row_moves', [])
                 plan['details'] = self.plan.get('details', [])
             try:
                 target_allowed = target_key(self.config()) in self.config()['allowed_targets']
@@ -266,7 +270,7 @@ class Engine:
     def check(self, name='all', processing_date=''):
         processing = date.fromisoformat(processing_date or date.today().isoformat())
         config = self.config()
-        names = ['prices', 'drivers', 'fleet', 'target', 'csv'] if name == 'all' else [name]
+        names = ['prices', 'drivers', 'fleet', 'target', 'csv'] if name == 'all' else ['drivers', 'fleet'] if name == 'monthly' else [name]
         if name == 'all' and config['target_mode'] == 'google':
             names.append('backup')
         def work():
@@ -293,7 +297,7 @@ class Engine:
         from .docx_rules import apply_prices, apply_actions, apply_fleet, price_notes
         from .model_rows import requested_models, ensure_target_rows, prepare_garage_rows
         labels = {
-            'csv': 'Загрузить файл CSV в лист „Выгрузка_Бот_Гараж“',
+            'csv': 'Загрузить выгрузку в лист „Выгрузка_Бот_Гараж“',
             'garage': 'Обновить цены конкурентов в листе „Гараж“',
             'actions': 'Обновить количество акционных водителей в листе „Предложение цен“',
             'fleet': 'Обновить состав автопарка и простои в листе „Предложение цен“',
@@ -311,13 +315,13 @@ class Engine:
         selection_label = '; '.join(labels[item] for item in selected)
         processing = date.fromisoformat(processing_date)
         config = self.config()
-        required = [('target', 'Целевая копия')]
+        required = [('target', 'Целевая таблица')]
         if 'prices' in selected:
             required.append(('prices', 'Приказ_цены_2026.xlsx'))
         if any(item in selected for item in ('actions', 'fleet')):
             required.append(('drivers', 'Начисления за нужный месяц'))
         if 'csv' in selected:
-            required.append(('csv', 'CSV Гаража'))
+            required.append(('csv', 'Выгрузка Гаража (CSV / XLSX)'))
         if config['target_mode'] == 'google':
             if config['google_auth_mode'] == 'service_account':
                 required.append(('credentials', 'Ключ Google'))
@@ -430,7 +434,13 @@ class Engine:
                         selected_operation=selection_key, selected_operations=selected, operation_label=selection_label, details=details, model_rows=model_rows, row_templates=row_templates,
                         input_sheets=only, before=before, after=after, changes=changes, sources=sources,
                         config_digest=self.plan_config_digest(), warnings=warnings, **garage_plan)
-            plan['sheet_backups'] = planned_backups(before, changes, garage_plan['operations'], derived=garage_plan.get('derived', []))
+            from .row_layout import plan_layout
+            plan['row_moves'], layout_checks = plan_layout(before, after)
+            if plan['row_moves']:
+                details.append('Модели будут размещены внутри своих блоков; итоги и ссылки проверяются после переноса.')
+                plan.setdefault('derived', []).extend(layout_checks)
+            plan['sheet_backups'] = planned_backups(before, changes, garage_plan['operations'], derived=plan.get('derived', []),
+                                                   structural={m['sheet'] for m in plan['row_moves']})
             plan['backup_highlights'] = 1  # Included in the exact confirmed plan checksum.
             if config['target_mode'] == 'google' and config['google_auth_mode'] == 'oauth':
                 plan['google_identity'] = self.google.identity(config)
@@ -459,7 +469,7 @@ class Engine:
             if not self.plan or self.plan['id'] != identity or self.plan['checksum'] != checksum or self.state['phase'] != 'preview':
                 raise AppError('Подтверждение не соответствует текущему плану. Подготовьте обновление заново.')
             approved = copy.deepcopy(self.plan)
-            if not approved['changes'] and not approved.get('operations'):
+            if not approved['changes'] and not approved.get('operations') and not approved.get('row_moves'):
                 raise AppError('Изменений нет. Запись и новая резервная копия не нужны.')
         def work():
             guard_target(self.config())
@@ -518,6 +528,11 @@ class Engine:
                 self.store.log('INFO', 'Отправка всех частей завершена. Читаем таблицу для итоговой сверки.')
                 self.set_phase(step=3, detail='')
                 adapter.verify(approved)
+                formatting_warnings = getattr(adapter, 'formatting_warnings', [])
+                if formatting_warnings:
+                    result['warnings'] = formatting_warnings
+                    for warning in formatting_warnings:
+                        self.store.log('WARNING', warning)
                 result.update(status='done', completed=stamp(), message='Обновление завершено, результат проверен.')
                 atomic_json(result_path, result)
                 with self.lock:

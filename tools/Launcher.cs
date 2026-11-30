@@ -5,14 +5,15 @@ using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
+using System.Threading;
 
 [assembly: AssemblyTitle("Shoko Analytics")]
 [assembly: AssemblyDescription("Shoko Analytics desktop launcher")]
 [assembly: AssemblyCompany("Shoko")]
 [assembly: AssemblyProduct("Shoko Analytics")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0")]
-[assembly: AssemblyInformationalVersion("0.1.0")]
+[assembly: AssemblyVersion("1.1.4.0")]
+[assembly: AssemblyFileVersion("1.1.4")]
+[assembly: AssemblyInformationalVersion("1.1.4")]
 
 internal static class Launcher
 {
@@ -106,7 +107,7 @@ internal static class Launcher
     {
         if (String.IsNullOrEmpty(report)) return null;
         StringBuilder text = new StringBuilder();
-        text.AppendLine("SHOKOLAD / SHOKO ANALYTICS 0.1.0 — ОШИБКА ЗАПУСКА");
+        text.AppendLine("SHOKOLAD / SHOKO ANALYTICS 1.1.4 — ОШИБКА ЗАПУСКА");
         text.AppendLine("Время: " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss zzz"));
         text.AppendLine("Этап EXE: " + phase);
         text.AppendLine("Код завершения: " + code + " (0x" + unchecked((uint)code).ToString("X8") + ")");
@@ -154,6 +155,13 @@ internal static class Launcher
 
     [STAThread]
     private static int Main(string[] arguments)
+    {
+        // Installer observes this mutex; never force-closes an update in progress.
+        using (Mutex running = new Mutex(false, "ShokoAnalytics.Desktop.Running"))
+            return Run(arguments);
+    }
+
+    private static int Run(string[] arguments)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string report = PrepareReport(root);

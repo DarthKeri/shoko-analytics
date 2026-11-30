@@ -2,7 +2,8 @@
 from datetime import timedelta
 from pathlib import Path
 from .storage import AppError
-from .adapters import read_excel, read_csv
+from .adapters import read_excel
+from .bot_sources import read_garage_export
 from .calculation import assemble_prostoi, source_rows, date_columns, number
 from .garage import bot_offers, match_garage_rows
 
@@ -41,14 +42,15 @@ def read_prostoi_source(path, processing):
 
 def read_bot_source(path):
     try:
-        rows = read_csv(path)
+        rows = read_garage_export(path)
         offers = bot_offers(rows)
         if not offers:
-            raise AppError('Нет подходящих предложений: нужны бензин, автомат, тариф Эконом/Комфорт/Комфорт+, '
+            raise AppError('Нет подходящих предложений: нужны бензин, автомат, '
                            'положительная цена 7/0; Автопорт исключается.')
     except AppError as exc:
-        raise AppError(f'CSV из бота «{Path(path).name}»: {exc} Выберите полную выгрузку нужного города.') from None
-    return rows
+        raise AppError(f'Выгрузка Гаража «{Path(path).name}»: {exc} Выберите полную выгрузку нужного города.') from None
+    from .garage import without_own_park
+    return without_own_park(rows)
 
 
 def check_bot_source(path, adapter, rows=None):
@@ -57,6 +59,9 @@ def check_bot_source(path, adapter, rows=None):
         name, template = adapter.garage_template()
         matched = match_garage_rows(template, rows)
     except AppError as exc:
-        raise AppError(f'CSV из бота «{Path(path).name}»: {exc}') from None
-    return (f'CSV «{Path(path).name}»: колонки и данные проверены; строк: {len(rows) - 1}, '
-            f'подходящих предложений: {matched["eligible"]}, совпадений с листом «{name}»: {matched["matched"]}.')
+        raise AppError(f'Выгрузка Гаража «{Path(path).name}»: {exc}') from None
+    missing = [f'{d["model"]} {d["year"]}' for d in matched['diagnostics'] if not d['matched']]
+    detail = (' Без подходящих предложений: ' + ', '.join(missing) + '.') if missing else ''
+    source = 'XLSX, лист «Объявления»' if Path(path).suffix.lower() == '.xlsx' else 'CSV'
+    return (f'{source}. Выгрузка «{Path(path).name}»: колонки и данные проверены; строк: {len(rows) - 1}, '
+            f'подходящих предложений: {matched["eligible"]}, совпадений с листом «{name}»: {matched["matched"]}. Сопоставление: марка, модель и год; тариф не ограничивает выборку.' + detail)

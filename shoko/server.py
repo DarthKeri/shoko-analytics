@@ -154,7 +154,7 @@ class Server:
             if body.get('kind') == 'folder':
                 result = self.window.create_file_dialog(webview.FileDialog.FOLDER)
             else:
-                types = {'xlsx': ('Excel (*.xlsx)',), 'csv': ('CSV (*.csv)',), 'json': ('Google JSON (*.json)',)}
+                types = {'xlsx': ('Excel (*.xlsx)',), 'csv': ('CSV (*.csv)',), 'garage': ('Выгрузка Гаража (*.csv;*.xlsx)',), 'json': ('Google JSON (*.json)',)}
                 result = self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False, file_types=types.get(body.get('kind'), ('All files (*.*)',)))
             return {'path': result[0] if result else ''}
         if action == 'open-folder':

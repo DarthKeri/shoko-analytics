@@ -2,10 +2,18 @@
 import copy
 import math
 import re
+import unicodedata
+from openpyxl.formula import Tokenizer as ExcelTokenizer
 from datetime import datetime
 from openpyxl.utils import get_column_letter, column_index_from_string
 from .storage import AppError
 from .calculation import TARGET, cell, set_cell
+
+class Tokenizer(ExcelTokenizer):
+    # openpyxl recognizes LF whitespace but does not flush the preceding
+    # operand on LF, emitting whitespace before that operand. Preserve order.
+    TOKEN_ENDERS = ExcelTokenizer.TOKEN_ENDERS + '\n'
+
 
 DATED = re.compile(r'^Гараж (\d{2}\.\d{2}\.\d{4})$')
 LINK = re.compile(r"^='(Гараж \d{2}\.\d{2}\.\d{4})'!\$?([A-Z]+)\$?(\d+)$", re.I)
@@ -14,9 +22,8 @@ EMPTY_LINK = re.compile(r"""^=IF\(\s*('Гараж \d{2}\.\d{2}\.\d{4}'!\$?[A-Z]+
 ERROR_LINK = re.compile(r"""^=IFERROR\(\s*('Гараж \d{2}\.\d{2}\.\d{4}'!\$?[A-Z]+\$?\d+)\s*[;,]\s*"([^"]{0,100})"\s*\)$""", re.I)
 ERROR_VALUES = {'#DIV/0!', '#N/A', '#REF!', '#VALUE!', '#NUM!', '#NAME?', '#NULL!', '#ERROR!'}
 SUMMARY = {10: 'N', 11: 'BE', 12: 'BF', 13: 'L', 14: 'BH', 15: 'BI'}
-REQUIRED = ('Марка и модель', 'Тариф', 'Год выпуска', 'Цена аренды 7 / 0', 'Тип топлива', 'КПП', 'Таксопарк')
+REQUIRED = ('Марка и модель', 'Год выпуска', 'Цена аренды 7 / 0', 'Тип топлива', 'КПП', 'Таксопарк')
 BRANDS = {'volkswagen', 'skoda', 'kia', 'nissan', 'toyota', 'hyundai', 'chery', 'cherry', 'geely', 'haval', 'jac', 'faw'}
-
 
 def latest_garage(names):
     dated = []
@@ -52,7 +59,8 @@ def normalize_class(value):
 
 
 def normalize_model(value):
-    value = ' '.join(str(value).casefold().split())
+    value = ' '.join(unicodedata.normalize('NFKC', str(value)).casefold().split())
+    value = re.sub(r"\bcee['’‘`ʼ]d\b", 'ceed', value)
     value = re.sub(r'\s+[кk]$', '', value).strip()
     if value.startswith('kia k5 комфорт'):
         value = 'kia k5'
@@ -68,52 +76,201 @@ def car_key(row):
 
 
 def ignored(key):
-    return key in {('эконом', 'ceed', '2018'), ('эконом', 'ceed sw', '2020'), ('комфорт+', 'bestune t77', '2023')}
+    # Retained for the plan schema; source filters replace obsolete model skips.
+    return False
 
 
-def classes_match(car, bot):
-    if car[0] == bot[0]:
-        return True
-    special = (car[1] == 'arrizo 8' and car[2] == '2024') or (car[1] == 'j7' and car[2] == '2022') or (car[1] == 'optima' and car[2] in ('2019', '2020'))
-    return special and car[0] in ('комфорт', 'комфорт+') and bot[0] in ('комфорт', 'комфорт+')
+def market_model(value):
+    """Exact market identity: retain make and significant model/body suffixes."""
+    value = ' '.join(unicodedata.normalize('NFKC', str(value)).casefold().split())
+    value = re.sub(r"\bcee['’‘`ʼ]d\b", 'ceed', value)
+    value = re.sub(r'\s+[кk]$', '', value).strip()
+    # Existing reviewed aliases; never drop an arbitrary make or trim.
+    if value == 'kia k5 комфорт':
+        value = 'kia k5'
+    if value.startswith('cherry '):
+        value = 'chery ' + value[7:]
+    return value
 
 
-def bot_offers(rows):
+def own_park(value):
+    text = unicodedata.normalize('NFKC', str(value)).casefold()
+    text = re.sub(r'[\u200b-\u200f\ufeff]', '', text)
+    return bool(re.search(r'(?<!\w)(?:авто[\s\-–—]*порт|a(?:u|v)to[\s\-–—]*port)(?!\w)', text))
+
+
+def without_own_park(rows):
+    headers=[str(v).strip() for v in rows[0]] if rows else []
+    if headers.count('Таксопарк') != 1:
+        # Use the same strict schema validation/error as the calculation.
+        bot_offers(rows)
+    column = headers.index('Таксопарк')
+    return [rows[0]] + [row for row in rows[1:] if not own_park(cell(row, column))]
+
+
+def competitor_columns(rows, validate=True):
+    """Keep P:BC and calculation columns stable; append overflow after user data."""
+    header = rows[0] if rows else []
+    base = list(range(15, 55))
+    if validate and any(not re.fullmatch(fr'Конкурент\s+{n}', str(cell(header,c)).strip(), re.I)
+           for n,c in enumerate(base,1)):
+        raise AppError('В шаблоне Гаража нужны колонки «Конкурент 1…40» в P:BC. Проверьте структуру.')
+    extra = [(c,int(m[1])) for c,h in enumerate(header) if c >= 103
+             and (m := re.fullmatch(r'Конкурент\s+(\d+)', str(h).strip(), re.I))]
+    if extra:
+        start=extra[0][0]
+        if extra != [(start+i,41+i) for i in range(len(extra))]:
+            raise AppError('Гараж: нарушена последовательность дополнительных колонок конкурентов.')
+    return base + [c for c,n in extra]
+
+
+def market_arguments(rows, number):
+    cols=competitor_columns(rows)
+    return f'P{number}:BC{number}' + (f';{get_column_letter(cols[40]+1)}{number}:{get_column_letter(cols[-1]+1)}{number}' if len(cols)>40 else '')
+
+
+def market_prices(rows, row):
+    return [cell(rows[row],c) for c in competitor_columns(rows,validate=False)]
+
+
+def market_range_values(rows, row, arguments):
+    allowed=set(competitor_columns(rows,validate=False))
+    columns=[]
+    for part in re.split('[;,]', arguments.replace('$','')):
+        m=re.fullmatch(r'([A-Z]+)(\d+):([A-Z]+)(\d+)',part,re.I)
+        if not m or int(m[2])!=row+1 or int(m[4])!=row+1:
+            raise AppError('Неожиданный диапазон формулы рынка Гаража.')
+        start,end=(column_index_from_string(m[i])-1 for i in (1,3))
+        group=list(range(start,end+1))
+        if not group or not set(group)<=allowed or set(group)&set(columns):
+            raise AppError('Неожиданный диапазон формулы рынка Гаража.')
+        columns.extend(group)
+    return [cell(rows[row],c) for c in columns]
+
+
+def expand_market(rows, prices):
+    cols=competitor_columns(rows)
+    wanted=max(len(cols), max(map(len, prices.values()),default=0))
+    if wanted>len(cols):
+        start=cols[40] if len(cols)>40 else max(103,max((len(r) for r in rows),default=0))
+        # Existing unmanaged columns are never shifted or overwritten.
+        for i in range(len(cols)-40,wanted-40):
+            c=start+i
+            if any(cell(row,c) not in ('',None) for row in rows):
+                raise AppError('Гараж: место расширения конкурентов занято пользовательскими данными.')
+            set_cell(rows,0,c,f'Конкурент {41+i}')
+        cols=competitor_columns(rows)
+    for r,values in prices.items():
+        for i,c in enumerate(cols):
+            set_cell(rows,r,c,values[i] if i<len(values) else '')
+        # Tokenizer leaves quoted text and references to other sheets untouched.
+        args=market_arguments(rows,r+1)
+        for c,value in enumerate(rows[r]):
+            if not isinstance(value,dict) or set(value)!={'formula'}:continue
+            text=value['formula']
+            counted=re.fullmatch(r'=COUNTIF\(([^()]+)\)(?:\+COUNTIF\(([^()]+)\))?',text,re.I)
+            if counted:
+                first=counted[1].split(';')
+                # Two original arguments, or the rejected three-argument form
+                # found during QA; overflow is never treated as a criterion.
+                m=re.fullmatch(r'\$?P\$?(\d+):\$?([A-Z]+)\$?\1',first[0],re.I)
+                if m and int(m[1])==r+1 and 16<=column_index_from_string(m[2])<=55:
+                    if len(first)==3:
+                        market_range_values(rows,r,first[1])
+                    elif len(first)!=2:
+                        raise AppError('Гараж: неподдерживаемый критерий COUNTIF.')
+                    criterion=first[-1]
+                    if counted[2]:
+                        second=counted[2].split(';')
+                        if len(second)!=2 or second[1]!=criterion:
+                            raise AppError('Гараж: разные критерии счётчиков конкурентов.')
+                        market_range_values(rows,r,second[0])
+                    set_cell(rows,r,c,formula('='+ '+'.join(f'COUNTIF({area};{criterion})' for area in args.split(';'))))
+                    continue
+            tokens=Tokenizer(text).items
+            # openpyxl collapses runs of spaces/newlines on repeated parsing.
+            # Preserve the author's exact whitespace, as returned by Google.
+            position=1
+            for token in tokens:
+                if token.type=='WHITE-SPACE':
+                    end=position
+                    while end<len(text) and text[end].isspace():end+=1
+                    token.value=text[position:end]
+                else:
+                    end=position+len(token.value)
+                    if text[position:end]!=token.value:
+                        raise AppError(f'Гараж, {get_column_letter(c+1)}{r+1}: не удалось безопасно разобрать формулу.')
+                position=end
+            functions=[]
+            for i,token in enumerate(tokens):
+                if token.type=='FUNC':
+                    if token.subtype=='OPEN':functions.append(token.value[:-1].upper())
+                    elif token.subtype=='CLOSE':functions.pop()
+                    continue
+                if token.type!='OPERAND' or token.subtype!='RANGE':continue
+                m=re.fullmatch(r'\$?P\$?(\d+):\$?([A-Z]+)\$?\1',token.value,re.I)
+                if m and int(m[1])==r+1 and 16<=column_index_from_string(m[2])<=55:
+                    if not functions or functions[-1] not in ('MIN','MAX','AVERAGE','COUNT','COUNTA','SUM'):
+                        raise AppError(f'Гараж, {get_column_letter(c+1)}{r+1}: неподдерживаемая формула расширения рынка.')
+                    token.value=args
+                    if len(cols)>40 and i+2<len(tokens) and tokens[i+1].value in (';',','):
+                        following=tokens[i+2]
+                        if following.type=='OPERAND' and following.subtype=='RANGE' and re.fullmatch(fr'\$?{get_column_letter(cols[40]+1)}\$?{r+1}:\$?[A-Z]+\$?{r+1}',following.value,re.I):
+                            tokens[i+1].value=following.value=''
+                elif len(cols)>40 and re.fullmatch(fr'\$?{get_column_letter(cols[40]+1)}\$?{r+1}:\$?[A-Z]+\$?{r+1}',token.value,re.I):
+                    # Existing union overflow is already included by the first range.
+                    token.value=f'{get_column_letter(cols[40]+1)}{r+1}:{get_column_letter(cols[-1]+1)}{r+1}'
+            text='='+''.join(t.value for t in tokens)
+            set_cell(rows,r,c,formula(text))
+    return cols
+
+
+def scan_bot_offers(rows):
     if len(rows) < 2:
-        raise AppError('CSV Гаража пуст. Обновление заблокировано.')
+        raise AppError('Выгрузка Гаража пуст. Обновление заблокировано.')
     headers = [str(v).strip() for v in rows[0]]
     missing = [h for h in REQUIRED if h not in headers]
     if missing:
-        raise AppError('В CSV Гаража нет колонок: ' + ', '.join(missing))
+        raise AppError('В Выгрузка Гаража нет колонок: ' + ', '.join(missing))
     if any(headers.count(h) != 1 for h in REQUIRED):
-        raise AppError('В CSV Гаража повторяются обязательные заголовки. Выберите корректную выгрузку.')
+        raise AppError('В Выгрузка Гаража повторяются обязательные заголовки. Выберите корректную выгрузку.')
     columns = {h: headers.index(h) for h in REQUIRED}
-    result = []
+    if headers.count('Тариф') > 1:
+        raise AppError('В Выгрузка Гаража повторяется заголовок «Тариф».')
+    if 'Тариф' in headers:
+        columns['Тариф'] = headers.index('Тариф')
+    result, audit = [], []
     for n, row in enumerate(rows[1:], 2):
         v = {h: str(cell(row, c)).strip() for h, c in columns.items()}
-        if v['Тип топлива'].casefold() != 'бензин' or 'автомат' not in v['КПП'].casefold() or v['Таксопарк'].casefold() == 'автопорт':
+        identity = (market_model(v['Марка и модель']), v['Год выпуска'])
+        reason = ('Автопорт' if own_park(v['Таксопарк']) else
+                  'не бензин' if v['Тип топлива'].casefold() != 'бензин' else
+                  'не автомат' if 'автомат' not in v['КПП'].casefold() else
+                  'нет цены 7/0' if not v['Цена аренды 7 / 0'] else '')
+        audit.append((identity, reason))
+        if reason:
             continue
-        klass = normalize_class(v['Тариф'])
-        if klass not in ('эконом', 'комфорт', 'комфорт+') or not v['Цена аренды 7 / 0']:
-            continue
+        klass = normalize_class(v.get('Тариф', ''))
         # Accept currency and grouping spaces, never turn "1 500,50" into 150050.
         price = re.sub(r'\s+', '', v['Цена аренды 7 / 0']).replace('₽', '').replace('руб.', '').replace('руб', '').replace(',', '.')
         if not re.fullmatch(r'\d+(?:\.\d{1,2})?', price) or float(price) <= 0:
-            raise AppError(f'CSV Гаража, строка {n}: неверная цена аренды 7/0.')
+            raise AppError(f'Выгрузка Гаража, строка {n}: неверная цена аренды 7/0.')
         if not re.fullmatch(r'\d{4}', v['Год выпуска']):
-            raise AppError(f'CSV Гаража, строка {n}: неверный год выпуска.')
-        result.append(((klass, normalize_model(v['Марка и модель']), v['Год выпуска']), float(price)))
-    return result
+            raise AppError(f'Выгрузка Гаража, строка {n}: неверный год выпуска.')
+        result.append(((klass, identity[0], identity[1]), float(price)))
+    return result, audit
+
+
+def bot_offers(rows):
+    return scan_bot_offers(rows)[0]
 
 
 
 def match_garage_rows(template, csv_rows):
-    headers = template[0] if template else []
-    comp = [i for i, h in enumerate(headers) if re.fullmatch(r'Конкурент\s+([1-9]|[1-3]\d|40)', str(h).strip(), re.I)]
-    if comp != list(range(15, 55)):
-        raise AppError('В шаблоне Гаража нужны колонки «Конкурент 1…40» в P:BC. Проверьте структуру.')
-    offers = bot_offers(csv_rows)
+    competitor_columns(template)
+    offers, audit = scan_bot_offers(csv_rows)
     cars, prices, matched, cleared, skipped = {}, {}, 0, 0, 0
+    diagnostics = []
     for r, row in enumerate(template[1:], 1):
         key = car_key(row)
         if not key:
@@ -121,7 +278,20 @@ def match_garage_rows(template, csv_rows):
         if key in cars:
             raise AppError(f'Неоднозначные строки Гаража: {key[1]} / {key[2]}.')
         cars[key] = r
-        values = sorted(p for b, p in offers if b[1:] == key[1:] and classes_match(key, b)) if not ignored(key) else []
+        identity = (market_model(cell(row, 1)), key[2])
+        candidates = [(b,p) for b,p in offers if b[1:] == identity]
+        values = sorted(p for b,p in candidates)
+        reasons = {}
+        raw_count = 0
+        for source_identity, reason in audit:
+            if source_identity == identity:
+                raw_count += 1
+                if reason:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+        diagnostics.append(dict(row=r+1,model=str(cell(row,1)),year=key[2],
+                                garage_class=key[0],source_classes=sorted({b[0] for b,p in candidates}),
+                                matched=len(values),eligible_same_model_year=len(candidates),
+                                raw_same_model_year=raw_count, excluded_reasons=reasons))
         prices[r] = values
         if ignored(key):
             skipped += 1
@@ -130,8 +300,8 @@ def match_garage_rows(template, csv_rows):
         else:
             cleared += 1
     if not matched:
-        raise AppError(f'Гараж: ни одного совпадения. В CSV {len(csv_rows) - 1} записей, после фильтров {len(offers)}, строк шаблона {len(cars)}. Обновление всей таблицы заблокировано; старые цены не изменены.')
-    return dict(cars=cars, prices=prices, eligible=len(offers), matched=matched, cleared=cleared, ignored=skipped)
+        raise AppError(f'Гараж: ни одного совпадения. В выгрузке {len(csv_rows) - 1} записей, после фильтров {len(offers)}, строк шаблона {len(cars)}. Обновление всей таблицы заблокировано; старые цены не изменены.')
+    return dict(cars=cars, prices=prices, eligible=len(offers), matched=matched, cleared=cleared, ignored=skipped, diagnostics=diagnostics)
 
 
 def comparison_before(plan):
@@ -174,13 +344,12 @@ def summary_value(rows, row, col, visiting=None, native=False, expression=None):
             return text
         return _number(text, address)
     if native:
-        guarded_market = re.fullmatch(r'=IF\(COUNT\(P(\d+):([A-Z]+)\1\)=0;"-";(.*)\)', text, re.I|re.S)
-        if guarded_market and int(guarded_market[1])==row+1:
-            end=column_index_from_string(guarded_market[2])
-            if not 16<=end<=55:raise AppError('Неожиданный диапазон проверки рынка.')
-            if not any(type(cell(rows[row],c)) in (int,float) for c in range(15,end)):
+        guarded_market = re.fullmatch(r'=IF\(COUNT\(([^)]+)\)=0;"-";(.*)\)', text, re.I|re.S)
+        if guarded_market:
+            values=market_range_values(rows,row,guarded_market[1])
+            if not any(type(v) in (int,float) for v in values):
                 return '-'
-            return summary_value(rows,row,col,visiting,native=True,expression='='+guarded_market[3])
+            return summary_value(rows,row,col,visiting,native=True,expression='='+guarded_market[2])
     if native:
         guarded = re.fullmatch(r'=IFERROR\((.+)[;,]"(-|)"\)', text.upper().replace(' ', '').replace('$', ''))
         if guarded:
@@ -191,12 +360,9 @@ def summary_value(rows, row, col, visiting=None, native=False, expression=None):
         raise AppError(f'Циклическая формула Гаража: {address}.')
     visiting.add(col)
     text = text.upper().replace(' ', '').replace('$', '')
-    match = re.fullmatch(r'=(MIN|MAX|AVERAGE|COUNTA)\(([A-Z]+)(\d+):([A-Z]+)(\d+)\)', text)
-    if match and int(match[3]) == row + 1 == int(match[5]):
-        start, end = column_index_from_string(match[2]), column_index_from_string(match[4])
-        if not (16 <= start <= end <= 55):
-            raise AppError(f'Неожиданный диапазон формулы Гаража: {address}.')
-        values = [cell(rows[row], c - 1) for c in range(start, end + 1)]
+    match = re.fullmatch(r'=(MIN|MAX|AVERAGE|COUNTA)\(([^()]+)\)', text)
+    if match and ':' in match[2]:
+        values = market_range_values(rows,row,match[2])
         if match[1] == 'COUNTA':
             return sum(v not in ('', None) for v in values)
         numbers = [_number(v, address) for v in values if v not in ('', None)]
@@ -233,10 +399,7 @@ def prepare_garage(before, after, csv_rows, processing, update_links=True, archi
     matches = match_garage_rows(source['values'], csv_rows)
     cars = matches['cars']
     matched, cleared, skipped = (matches[k] for k in ('matched', 'cleared', 'ignored'))
-    comp = list(range(15, 55))
-    for r, prices in matches['prices'].items():
-        for i, c in enumerate(comp):
-            set_cell(rows, r, c, prices[i] if i < len(prices) else '')
+    comp = expand_market(rows, matches['prices'])
     operations = []
     if work_name != source_name:
         archive = _unique_archive(source_name, names)
@@ -297,7 +460,7 @@ def prepare_garage(before, after, csv_rows, processing, update_links=True, archi
                         skip_dash('собственная формула с прочерком; другое сопоставление модели')
                         continue
                     raise AppError(f'Предложение цен, {get_column_letter(col)}{r + 1}: модель/год не совпадают со ссылкой Гаража.')
-            elif not update_links and old in ('', None):
+            elif not update_links and (old is None or (isinstance(old, str) and not old.strip())):
                 empty_links += 1
                 continue  # Original importer leaves empty J:O cells untouched.
             elif not update_links:
@@ -334,4 +497,4 @@ def prepare_garage(before, after, csv_rows, processing, update_links=True, archi
     if not links and update_links:
         raise AppError('Не удалось связать Гараж с J:O листа «Предложение цен». Обновление заблокировано.')
     archived_errors = sum(isinstance(v, str) and v.startswith(('#DIV/0!', '#N/A', '#REF!', '#VALUE!', '#NUM!', '#NAME?', '#NULL!', '#ERROR!')) for row in source['values'] for v in row) if operations else 0
-    return dict(operations=operations, garage=dict(sheet=work_name, csv_rows=len(csv_rows) - 1, eligible=matches['eligible'], matched=matched, cleared=cleared, ignored=skipped, links=links, empty_links=empty_links, skipped_links=skipped_links, archived_errors=archived_errors), derived=expected, preserved=preserved)
+    return dict(operations=operations, garage=dict(sheet=work_name, csv_rows=len(csv_rows) - 1, eligible=matches['eligible'], capacity=len(comp), max_offers=max(map(len,matches['prices'].values()),default=0), model_diagnostics=matches['diagnostics'], matched=matched, cleared=cleared, ignored=skipped, links=links, empty_links=empty_links, skipped_links=skipped_links, archived_errors=archived_errors), derived=expected, preserved=preserved)

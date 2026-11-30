@@ -6,20 +6,20 @@ from openpyxl.utils import column_index_from_string, get_column_letter
 from .calculation import TARGET, cell, set_cell
 from .docx_rules import model_key, target_rows
 from .driver_prices import target_value_formula
-from .garage import formula_text, ERROR_VALUES, summary_value
+from .garage import formula_text, ERROR_VALUES, summary_value, competitor_columns
 from .storage import AppError
 
 MARKET = ('J','K','L','M','BE','BF','BG','BH','BI','BO','BQ')
 MARKET_NUMBERS = ('BS','BT','BU','BV')
 MARKET_DERIVED = ('CH','CI','CJ')
 RECOMMENDATIONS = tuple(get_column_letter(c) for c in range(90,104))  # CL:CY
-GUARD = re.compile(r'^=IF\(COUNT\(P(\d+):([A-Z]+)\1\)=0;"-";(.*)\)$',re.I|re.S)
-READY_GUARD = re.compile(r'^=IF\(OR\(COUNT\(P(\d+):BC\1\)=0;COUNT\(\$BR\1;\$E\1;\$F\1;\$G\1(?:;\$BX\1)?\)<[45]\);"-";(.*)\)$',re.I|re.S)
-COMMENT_GUARD = re.compile(r'^=IF\(COUNT\(P(\d+):BC\1\)=0;"Недостаточно рыночных данных";IF\(COUNT\(\$BR\1;\$E\1;\$F\1;\$G\1(?:;\$BX\1)?\)<[45];"Недостаточно исходных данных";(.*)\)\)$',re.I|re.S)
+GUARD = re.compile(r'^=IF\(COUNT\(P(\d+):([A-Z]+)\1(?:;[A-Z]+\1:[A-Z]+\1)?\)=0;"-";(.*)\)$',re.I|re.S)
+READY_GUARD = re.compile(r'^=IF\(OR\(COUNT\(P(\d+):BC\1(?:;[A-Z]+\1:[A-Z]+\1)?\)=0;COUNT\(\$BR\1;\$E\1;\$F\1;\$G\1(?:;\$BX\1)?\)<[45]\);"-";(.*)\)$',re.I|re.S)
+COMMENT_GUARD = re.compile(r'^=IF\(COUNT\(P(\d+):BC\1(?:;[A-Z]+\1:[A-Z]+\1)?\)=0;"Недостаточно рыночных данных";IF\(COUNT\(\$BR\1;\$E\1;\$F\1;\$G\1(?:;\$BX\1)?\)<[45];"Недостаточно исходных данных";(.*)\)\)$',re.I|re.S)
 
 
 RENTAL_GUARD = re.compile(r'^=IF\(COUNT\(\$BX(\d+)\)=0;"-";(.*)\)$',re.I|re.S)
-RENTAL_COMMENT_GUARD = re.compile(r'^=IF\(COUNT\(P(\d+):BC\1\)=0;"Недостаточно рыночных данных";IF\(\$BX\1="-";"Нет арендного парка";IF\(COUNT\(\$BR\1;\$E\1;\$F\1;\$G\1;\$BX\1\)<5;"Недостаточно исходных данных";(.*)\)\)\)$',re.I|re.S)
+RENTAL_COMMENT_GUARD = re.compile(r'^=IF\(COUNT\(P(\d+):BC\1(?:;[A-Z]+\1:[A-Z]+\1)?\)=0;"Недостаточно рыночных данных";IF\(\$BX\1="-";"Нет арендного парка";IF\(COUNT\(\$BR\1;\$E\1;\$F\1;\$G\1;\$BX\1\)<5;"Недостаточно исходных данных";(.*)\)\)\)$',re.I|re.S)
 
 
 def rental_ratio_formula(row):
@@ -193,7 +193,7 @@ def verify_garage_repairs(snapshot,plan):
                 else:
                     expected=_number(cell(row,79),'CB')*(.6+.2*_number(cell(row,81),'CD')+.2*_number(cell(row,76),'BY'))
                 _same(cell(row,column_index_from_string(column)-1),expected,f'{sheet}, {column}{r+1}')
-        markets=[v for v in row[15:55] if type(v) in (int,float)]
+        markets=[cell(row,c) for c in competitor_columns(plan['after'][sheet],validate=False) if type(cell(row,c)) in (int,float)]
         ready=all(type(cell(row,c)) in (int,float) for c in ((69,4,5,6,75) if rental_columns else (69,4,5,6)))
         for column in check['recommendations']:
             if not markets or not ready:

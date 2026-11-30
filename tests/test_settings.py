@@ -30,7 +30,7 @@ class SettingsTests(unittest.TestCase):
         self.engine.close()
         self.engine = Engine(self.root)
         self.assertTrue(self.engine.config()['initialized'])
-        self.assertEqual(self.engine.config()['drivers'], 'C:/data/Начисление_08-26.xlsx')
+        self.assertEqual(self.engine.config()['drivers'], 'C:/data/Начисление_{month}-{yy}.xlsx')
         self.assertFalse(any(k.startswith('telegram_') for k in self.engine.config()))
         self.assertEqual(list((self.root / 'backups').iterdir()), [])
         self.assertEqual(len(list(self.root.glob('settings*'))), 1)
